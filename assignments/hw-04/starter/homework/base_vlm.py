@@ -18,7 +18,7 @@ class BaseVLM:
 
         self.model = AutoModelForVision2Seq.from_pretrained(
             checkpoint,
-            torch_dtype=torch.bfloat16,
+            torch_dtype=torch.bfloat16 if DEVICE == 'cuda' and torch.cuda.is_bf16_supported() else torch.float32,
             _attn_implementation="eager",
         ).to(DEVICE)
         self.device = DEVICE
@@ -78,7 +78,7 @@ class BaseVLM:
             messages.append([message])
 
         # Prepare inputs
-        prompts = [self.processor.apply_chat_template(message, add_generation_prompt=True) for message in messages]
+        prompts = [self.processor.apply_chat_template(message, add_generation_prompt=True, tokenize=False) for message in messages]
         inputs = self.processor(
             text=prompts, images=images, return_tensors="pt", padding=True, truncation=True, padding_side="left"
         )
@@ -86,7 +86,7 @@ class BaseVLM:
 
         # Set generation parameters
         generate_params = {
-            "max_new_tokens": 32,
+            "max_new_tokens": 16,
             "do_sample": temperature > 0,
             "eos_token_id": self.processor.tokenizer.eos_token_id,
         }
@@ -101,9 +101,9 @@ class BaseVLM:
         with torch.no_grad():
             outputs = self.model.generate(**inputs, **generate_params)
 
-        # Decode outputs
+        # Decode only newly generated tokens.
         generated_texts = self.processor.batch_decode(
-            outputs,
+            outputs[:, inputs['input_ids'].shape[1]:],
             skip_special_tokens=True,
         )
 
