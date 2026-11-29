@@ -18,7 +18,7 @@ class BaseVLM:
 
         self.model = AutoModelForVision2Seq.from_pretrained(
             checkpoint,
-            torch_dtype=torch.bfloat16 if DEVICE == 'cuda' and torch.cuda.is_bf16_supported() else torch.float32,
+            torch_dtype=torch.bfloat16 if DEVICE == 'cuda' and (torch.cuda.get_device_capability()[0] >= 8) else torch.float32,
             _attn_implementation="eager",
         ).to(DEVICE)
         self.device = DEVICE
@@ -107,14 +107,7 @@ class BaseVLM:
             skip_special_tokens=True,
         )
 
-        # Extract only the assistant's answer
-        cleaned_texts = []
-        for text in generated_texts:
-            # Find the last occurrence of "Assistant:" and take everything after
-            if "Assistant:" in text:
-                cleaned_texts.append(text.split("Assistant:")[-1].strip())
-            else:
-                cleaned_texts.append(text.strip())
+        cleaned_texts = [text.strip() for text in generated_texts]
 
         # Handle multiple return sequences
         if num_return_sequences is not None:
