@@ -154,12 +154,19 @@ def extract_kart_objects(
 
     with open(info_path) as f:
         info = json.load(f)
+    if not 0 <= view_index < len(info["detections"]):
+        raise ValueError(f"View {view_index} outside metadata")
     names = info.get("kart_names", info.get("karts"))
     if names is None:
         raise ValueError("No kart names in metadata")
     karts = {}
     for detection in info["detections"][view_index]:
+        if len(detection) < 6:
+            raise ValueError("Incomplete detection")
         cls, tid, x1, y1, x2, y2 = detection[:6]
+        x1, y1, x2, y2 = map(float, (x1, y1, x2, y2))
+        if not np.isfinite([x1, y1, x2, y2]).all():
+            raise ValueError("Non-finite detection")
         if int(cls) != 1:
             continue
         tid = int(tid)
@@ -167,6 +174,8 @@ def extract_kart_objects(
         y1, y2 = max(0, y1 * img_height / ORIGINAL_HEIGHT), min(img_height, y2 * img_height / ORIGINAL_HEIGHT)
         if x2 - x1 < min_box_size or y2 - y1 < min_box_size:
             continue
+        if tid < 0:
+            raise ValueError("Negative kart index")
         entry = names[str(tid)] if isinstance(names, dict) else names[tid]
         name = entry.get("kart_name", entry.get("name")) if isinstance(entry, dict) else entry
         if not isinstance(name, str) or not name:
@@ -244,21 +253,21 @@ def generate_qa_pairs(info_path: str, view_index: int, img_width: int = 150, img
         return pairs
     add("What kart is the ego car?", ego["kart_name"])
     ex, ey = ego["center"]
-    counts = dict.fromkeys(("left", "right", "front", "behind"), 0)
+    counts = dict.fromkeys(("left", "right", "front", "back"), 0)
     for kart in karts:
         if kart is ego:
             continue
         x, y = kart["center"]
         side = "left" if x < ex else "right"
-        depth = "front" if y < ey else "behind"
+        depth = "front" if y < ey else "back"
         counts[side] += 1
         counts[depth] += 1
         name = kart["kart_name"]
         add(f"Is {name} to the left or right of the ego car?", side)
         add(f"Is {name} in front of or behind the ego car?", depth)
-        add(f"Where is {name} relative to the ego car?", f"{depth} and to the {side}")
-    for direction, phrase in (("left","to the left"), ("right","to the right"), ("front","in front"), ("behind","behind")):
-        add(f"How many karts are {phrase} {'of ' if direction != 'behind' else ''}the ego car?", counts[direction])
+        add(f"Where is {name} relative to the ego car?", f"{depth} and {side}")
+    for direction, phrase in (("left","to the left"), ("right","to the right"), ("front","in front"), ("back","behind")):
+        add(f"How many karts are {phrase} {'of ' if direction != 'back' else ''}the ego car?", counts[direction])
     return pairs
 
 
