@@ -1,6 +1,8 @@
 """Offline regression tests: no pretrained weights or real dataset required."""
 import json
 import random
+import shutil
+from zipfile import ZipFile
 import tempfile
 import unittest
 from pathlib import Path
@@ -17,7 +19,8 @@ from homework.build_training_data import build, balanced
 from homework.training_utils import answer_labels, pad_images, multi_positive_loss
 from homework.clip import CLIP, clip_data_collator
 from homework.finetune import custom_data_collator
-from run_hw4 import verify_grade
+from run_hw4 import verify_grade, create_submission
+import run_hw4
 
 
 def metadata():
@@ -187,6 +190,33 @@ class TrainingContractTests(unittest.TestCase):
 
 
 class SubmissionTests(unittest.TestCase):
+    def test_compact_bundle_layout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shutil.copy2(Path(run_hw4.__file__).parent/"bundle.py",root/"bundle.py")
+            hw = root/"homework"
+            hw.mkdir()
+            (hw/"__init__.py").write_text("# stub")
+            for name in ("vlm_model","clip_model"):
+                model = hw/name
+                model.mkdir()
+                for f in ("adapter_config.json","adapter_model.safetensors"):
+                    (model/f).write_bytes(b"fake checkpoint")
+                (model/"checkpoint-100").mkdir()
+                (model/"checkpoint-100"/"optimizer.pt").write_bytes(b"ignore")
+            projection = hw/"clip_model/additional_weights.pt"
+            projection.write_bytes(b"fake projection")
+            with patch.object(run_hw4,"ROOT",root):
+                out = create_submission("testid")
+                with ZipFile(out) as z:
+                    files = {n for n in z.namelist() if not n.endswith("/")}
+                    self.assertEqual(files,{"homework/__init__.py","homework/vlm_model/adapter_config.json",
+                        "homework/vlm_model/adapter_model.safetensors","homework/clip_model/adapter_config.json",
+                        "homework/clip_model/adapter_model.safetensors","homework/clip_model/additional_weights.pt"})
+                projection.unlink()
+                with self.assertRaises(FileNotFoundError):
+                    create_submission("testid")
+
     def test_grader_score_gate(self):
         log = "[INFO] Testing accuracy is: 0.700000\n[INFO] Testing accuracy is: 0.850000\n[INFO] Total 105 / 100"
         self.assertEqual(verify_grade(log,0,105),105)
