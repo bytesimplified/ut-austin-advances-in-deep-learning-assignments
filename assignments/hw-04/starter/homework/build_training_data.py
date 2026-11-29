@@ -61,6 +61,8 @@ def balanced(rows, limit, kind, label, rng):
 
 
 def build(data_dir="data", frames=1800, qa_limit=18000, caption_limit=30000, seed=42):
+    if qa_limit <= 0 or caption_limit <= 0:
+        raise ValueError("Dataset limits must be positive")
     root = Path(data_dir)
     train = root / "train"
     rng = random.Random(seed)
@@ -72,9 +74,11 @@ def build(data_dir="data", frames=1800, qa_limit=18000, caption_limit=30000, see
         files = files[:frames]
     qa, captions = [], []
     skipped = 0
+    views = 0
     for i, info in enumerate(files, 1):
         prefix = info.name.removesuffix("_info.json")
         for im in sorted(train.glob(prefix + "_*_im.jpg")):
+            views += 1
             view = int(im.name.split("_")[1])
             ref = im.relative_to(root).as_posix()
             try:
@@ -91,14 +95,22 @@ def build(data_dir="data", frames=1800, qa_limit=18000, caption_limit=30000, see
             print(f"{i}/{len(files)} frames: {len(qa)} QA, {len(captions)} captions", flush=True)
     if not qa or not captions:
         raise RuntimeError("No training labels generated; inspect metadata schema")
-    if skipped > max(10, len(qa)//100):
+    if skipped > max(0, views//100):
         raise RuntimeError(f"Too many invalid metadata entries: {skipped}")
     qa = list({(x["image_file"], x["question"], x["answer"]): x for x in qa}.values())
     captions = list({(x["image_file"], x["caption"]): x for x in captions}.values())
     qa = balanced(qa, qa_limit, lambda x: qa_kind(x["question"]), lambda x: x["answer"], rng)
+    positives = defaultdict(set)
+    for row in captions:
+        positives[row["image_file"]].add(row["caption"])
     captions = balanced(captions, caption_limit, lambda x: cap_kind(x["caption"]), lambda x: x["caption"], rng)
+    for row in captions:
+        row["positive_captions"] = sorted(positives[row["image_file"]])
     for rows, filename in ((qa, "generated_qa_pairs.json"), (captions, "generated_captions.json")):
-        (train / filename).write_text(json.dumps(rows), encoding="utf-8")
+        path = train / filename
+        temp = path.with_suffix(".tmp")
+        temp.write_text(json.dumps(rows), encoding="utf-8")
+        temp.replace(path)
     print("QA:", len(qa), Counter(qa_kind(x["question"]) for x in qa))
     print("Captions:", len(captions), Counter(cap_kind(x["caption"]) for x in captions))
     return len(qa), len(captions)

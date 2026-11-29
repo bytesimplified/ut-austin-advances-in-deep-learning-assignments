@@ -31,20 +31,13 @@ def generate_caption(info_path: str, view_index: int, img_width: int = 150, img_
             captions.append(f"The track is {a}.")
         elif q == "How many karts are there in the scenario?":
             captions.append(f"There are {a} karts in the scene.")
-            captions.append(f"There are {a} karts in the scenario.")
         elif q.startswith("Is ") and "to the left or right" in q:
             name = q.split()[1]
-            captions.append(f"{name} is to the {a} of the ego car.")
+            captions.append(f"{name} is {a} of the ego car.")
         elif q.startswith("Is ") and "in front of or behind" in q:
             name = q.split()[1]
             position = "in front of" if a == "front" else "behind"
             captions.append(f"{name} is {position} the ego car.")
-        elif q.startswith("Where is "):
-            name = q.split()[2]
-            position = a.replace("front and", "in front of and").replace("behind and", "behind and")
-            captions.append(f"{name} is {position} of the ego car.")
-        elif q.startswith("How many karts are "):
-            captions.append(f"There are {a} karts {q[len('How many karts are '):-1]}.")
     return list(dict.fromkeys(captions))
 
 
