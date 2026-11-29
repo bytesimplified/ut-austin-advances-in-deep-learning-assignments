@@ -9,12 +9,11 @@ from torch.utils.tensorboard import SummaryWriter
 from transformers import AutoProcessor, Trainer, TrainingArguments
 
 from .base_vlm import BaseVLM
+from .training_utils import pad_images, answer_labels
 from .data import VQADataset, benchmark
 
 DEVICE = "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
 
-processor = AutoProcessor.from_pretrained("HuggingFaceTB/SmolVLM-256M-Instruct")
-processor.image_processor.do_image_splitting = False
 
 
 def load(model_name: str = "vlm_model") -> BaseVLM:
@@ -38,16 +37,17 @@ def custom_data_collator(features: list[dict[str, torch.Tensor]]) -> dict[str, t
     def pad_tensor(tensor, pad_value):
         return torch.cat([tensor, torch.full((max_length - tensor.shape[0],), pad_value, dtype=tensor.dtype)])
 
-    input_ids = torch.stack([pad_tensor(f["input_ids"], pad_value=processor.tokenizer.eos_token_id) for f in features])
+    input_ids = torch.stack([pad_tensor(f["input_ids"], pad_value=features[0]["pad_token_id"]) for f in features])
     attention_mask = torch.stack([pad_tensor(f["attention_mask"], pad_value=0) for f in features])
     labels = torch.stack([pad_tensor(f["labels"], pad_value=-100) for f in features])
-    pixel_values = torch.stack([f["pixel_values"] for f in features])  # assume all are same shape
+    pixel_values, pixel_attention_mask = pad_images(features)
 
     return {
         "input_ids": input_ids,
         "attention_mask": attention_mask,
         "labels": labels,
         "pixel_values": pixel_values,
+        "pixel_attention_mask": pixel_attention_mask,
     }
 
 
@@ -59,7 +59,8 @@ class VQADatasetForTraining(Dataset):
         self.image_token_id = self.processor.tokenizer.additional_special_tokens_ids[
             self.processor.tokenizer.additional_special_tokens.index("<image>")
         ]
-        self.processor.tokenizer.pad_token = self.processor.tokenizer.eos_token
+        if self.processor.tokenizer.pad_token_id is None:
+            self.processor.tokenizer.pad_token = self.processor.tokenizer.eos_token
 
     def __len__(self):
         return len(self.dataset)
@@ -71,29 +72,19 @@ class VQADatasetForTraining(Dataset):
         assistant = {"role": "assistant", "content": [{"type": "text", "text": str(item["answer"])}]}
         prompt = self.processor.apply_chat_template([user], add_generation_prompt=True, tokenize=False)
         full = self.processor.apply_chat_template([user, assistant], add_generation_prompt=False, tokenize=False)
-        prefix = self.processor(images=image, text=prompt, return_tensors="pt")
-        inputs = self.processor(images=image, text=full, return_tensors="pt")
+        prefix = self.processor(images=[[image]], text=prompt, return_tensors="pt")
+        inputs = self.processor(images=[[image]], text=full, return_tensors="pt")
         input_ids = inputs["input_ids"].squeeze(0)
         attention_mask = inputs["attention_mask"].squeeze(0)
         prefix_ids = prefix["input_ids"].squeeze(0)
-        common = 0
-        for a, b in zip(prefix_ids.tolist(), input_ids.tolist()):
-            if a != b:
-                break
-            common += 1
-        if common < len(prefix_ids) - 2 or common == len(input_ids):
-            raise ValueError("Training and generation prompt tokenization disagree")
-        labels = input_ids.clone()
-        labels[:common] = -100
-        labels[attention_mask == 0] = -100
-        decoded = self.processor.tokenizer.decode(labels[labels != -100], skip_special_tokens=True).strip()
-        if decoded != str(item["answer"]).strip():
-            raise ValueError(f"Answer supervision mismatch: {decoded!r} versus {item['answer']!r}")
+        labels = answer_labels(input_ids, attention_mask, prefix_ids, self.processor.tokenizer, item["answer"])
 
         return {
             "input_ids": input_ids.long(),
             "attention_mask": attention_mask.long(),
             "pixel_values": inputs["pixel_values"].squeeze(0),
+            "pixel_attention_mask": inputs["pixel_attention_mask"].squeeze(0) if "pixel_attention_mask" in inputs else None,
+            "pad_token_id": self.processor.tokenizer.pad_token_id,
             "labels": labels.long(),
         }
 
@@ -163,6 +154,8 @@ def train(
     # Prepare datasets
     train_dataset = VQADataset(train_dataset_name, data_dir)
 
+    if not len(train_dataset):
+        raise ValueError("No VLM training examples; run prepare first")
     train_dataset = VQADatasetForTraining(train_dataset, processor)
 
     if processor.tokenizer.pad_token is None:
