@@ -74,7 +74,7 @@ def main():
             bad = z.testzip()
             if bad:
                 raise RuntimeError(f"Corrupt ZIP entry {bad}")
-        result = subprocess.run([sys.executable,"-u","-m","grader",out.name,"-v"],
+        result = subprocess.run([sys.executable,"-u","-m","grader",out.name,"-v","--disable_color"],
                                 cwd=ROOT,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,
                                 text=True,check=True)
         print(result.stdout)
