@@ -253,6 +253,7 @@ def get_target_modules_for_lora(model: nn.Module) -> list[str]:
 
 def train(
     data_dir: Path | None = None,
+    train_dataset_name: str = "train",
     output_dir: str = "clip_model",
     num_train_epochs: float = 2.0,
     per_device_train_batch_size: int = 24,
@@ -295,11 +296,10 @@ def train(
     model.print_trainable_parameters()
     model.to(device)
     model.train()
-    model.gradient_checkpointing_enable()
     model.enable_input_require_grads()
 
     # load dataset
-    train_dataset = CaptionDataset("train", data_dir)
+    train_dataset = CaptionDataset(train_dataset_name, data_dir)
     train_dataset = CaptionDatasetForTraining(train_dataset, processor)
 
     training_args = TrainingArguments(
@@ -310,9 +310,10 @@ def train(
         per_device_train_batch_size=per_device_train_batch_size,
         gradient_accumulation_steps=gradient_accumulation_steps,
         gradient_checkpointing=True,
+        gradient_checkpointing_kwargs={"use_reentrant": False},
         learning_rate=learning_rate,
-        bf16=device == "cuda" and torch.cuda.is_bf16_supported(),
-        fp16=device == "cuda" and not torch.cuda.is_bf16_supported(),
+        bf16=device == "cuda" and (torch.cuda.get_device_capability()[0] >= 8),
+        fp16=device == "cuda" and not (torch.cuda.get_device_capability()[0] >= 8),
         remove_unused_columns=False,
         max_steps=max_steps,
         warmup_ratio=0.05,
@@ -356,6 +357,7 @@ def demo_train():
     )
 
 
+@torch.inference_mode()
 def test(ckpt_path: str, val_dataset: str = "valid_grader"):
     import tqdm
 
