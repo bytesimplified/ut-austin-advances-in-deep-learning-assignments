@@ -29,6 +29,45 @@ def verify_grade(log, returncode, min_score):
     return score
 
 
+def create_submission(utid):
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", utid):
+        raise ValueError("Invalid UT ID")
+    hw = ROOT / "homework"
+    keep = {"vlm_model": {"adapter_config.json","adapter_model.safetensors"},
+            "clip_model": {"adapter_config.json","adapter_model.safetensors","additional_weights.pt"}}
+    for name, filenames in keep.items():
+        for filename in filenames:
+            if not (hw/name/filename).is_file():
+                raise FileNotFoundError(hw/name/filename)
+    # Stage only source and the final required adapter files. Never include data,
+    # optimizer state, TensorBoard logs or previous runs. Preserve originals.
+    stage = ROOT / ".submission_stage" / "homework"
+    if stage.parent.exists():
+        shutil.rmtree(stage.parent)
+    stage.mkdir(parents=True)
+    for f in hw.glob("*.py"):
+        shutil.copy2(f, stage/f.name)
+    for name, filenames in keep.items():
+        (stage/name).mkdir()
+        for filename in filenames:
+            shutil.copy2(hw/name/filename, stage/name/filename)
+    run("bundle.py", stage, utid)
+    out = ROOT / (utid + ".zip")
+    if out.stat().st_size >= 50_000_000:
+        raise RuntimeError(f"Submission exceeds 50 MB: {out.stat().st_size} bytes")
+    with ZipFile(out) as z:
+        bad = z.testzip()
+        if bad:
+            raise RuntimeError(f"Corrupt ZIP entry {bad}")
+    with ZipFile(out) as z:
+        files = [n for n in z.namelist() if not n.endswith("/")]
+        if not files or any(not n.startswith("homework/") for n in files):
+            raise RuntimeError("Unexpected ZIP layout")
+        if any("checkpoint-" in n or "tensorboard" in n for n in files):
+            raise RuntimeError("Unexpected training artifact in ZIP")
+    return out
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--utid", required=True)
@@ -42,11 +81,13 @@ def main():
     p.add_argument("--clip-batch", type=int, default=16)
     p.add_argument("--workers", type=int, default=2)
     p.add_argument("--min-score", type=float, default=105)
-    p.add_argument("--smoke-steps", type=int, default=2)
+    p.add_argument("--smoke-steps", type=int, default=8)
     p.add_argument("--skip-smoke", action="store_true", help="Only after smoke checks already passed")
     args = p.parse_args()
     if not re.fullmatch(r"[A-Za-z0-9_-]+", args.utid):
         raise ValueError("Invalid UT ID")
+    if args.smoke_steps < 1:
+        p.error("--smoke-steps must be positive")
     os.chdir(ROOT)
     if args.stage in ("all","prepare"):
         run("-m","homework.build_training_data","--frames",args.frames,
@@ -71,33 +112,7 @@ def main():
             "--gradient_accumulation_steps",1,"--learning_rate",0.0002,"--num_workers",args.workers)
         run("-m","homework.clip","test","clip_model")
     if args.stage in ("all","bundle"):
-        hw = ROOT / "homework"
-        keep = {"vlm_model": {"adapter_config.json","adapter_model.safetensors"},
-                "clip_model": {"adapter_config.json","adapter_model.safetensors","additional_weights.pt"}}
-        for name, filenames in keep.items():
-            for filename in filenames:
-                if not (hw/name/filename).is_file():
-                    raise FileNotFoundError(hw/name/filename)
-        # Stage only source and the final required adapter files. Never include data,
-        # optimizer state, TensorBoard logs or previous runs. Preserve originals.
-        stage = ROOT / ".submission_stage" / "homework"
-        if stage.parent.exists():
-            shutil.rmtree(stage.parent)
-        stage.mkdir(parents=True)
-        for f in hw.glob("*.py"):
-            shutil.copy2(f, stage/f.name)
-        for name, filenames in keep.items():
-            (stage/name).mkdir()
-            for filename in filenames:
-                shutil.copy2(hw/name/filename, stage/name/filename)
-        run("bundle.py", stage, args.utid)
-        out = ROOT / (args.utid + ".zip")
-        if out.stat().st_size >= 50_000_000:
-            raise RuntimeError(f"Submission exceeds 50 MB: {out.stat().st_size} bytes")
-        with ZipFile(out) as z:
-            bad = z.testzip()
-            if bad:
-                raise RuntimeError(f"Corrupt ZIP entry {bad}")
+        out = create_submission(args.utid)
         result = subprocess.run([sys.executable,"-u","-m","grader",out.name,"-v","--disable_color"],
                                 cwd=ROOT,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,
                                 text=True)
