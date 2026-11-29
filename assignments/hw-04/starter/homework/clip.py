@@ -5,6 +5,7 @@ from typing import Any
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 import torchvision as tv
 from peft import LoraConfig, TaskType, get_peft_model
 from PIL import Image
@@ -14,8 +15,8 @@ from transformers import AutoProcessor, Trainer, TrainingArguments
 
 from .base_vlm import BaseVLM
 from .data import CaptionDataset, MultiChoiceQADataset
+from .training_utils import multi_positive_loss
 
-processor = AutoProcessor.from_pretrained("HuggingFaceTB/SmolVLM-256M-Instruct")
 
 device = "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
 
@@ -49,7 +50,7 @@ def clip_data_collator(features: list[dict[str, torch.Tensor]]) -> dict[str, tor
     def pad_tensor(tensor, pad_value):
         return torch.cat([tensor, torch.full((max_length - tensor.shape[0],), pad_value, dtype=tensor.dtype)])
 
-    input_ids = torch.stack([pad_tensor(f["input_ids"], pad_value=processor.tokenizer.eos_token_id) for f in features])
+    input_ids = torch.stack([pad_tensor(f["input_ids"], pad_value=features[0]["pad_token_id"]) for f in features])
     attention_mask = torch.stack([pad_tensor(f["attention_mask"], pad_value=0) for f in features])
     pixel_values = torch.stack([f["pixel_values"] for f in features])  # assume all are same shape
     # Every caption known to be true of an image is a positive, not just the diagonal.
@@ -69,11 +70,11 @@ class CaptionDatasetForTraining(Dataset):
         self.dataset = dataset
         self.positives = defaultdict(set)
         for row in dataset.captions:
-            self.positives[row["image_file"]].add(row["caption"])
+            self.positives[row["image_file"]].update(row.get("positive_captions", [row["caption"]]))
         self.image_processor = tv.transforms.Compose(
             [
                 tv.transforms.Resize(192),
-                tv.transforms.RandomResizedCrop(192, scale=(0.5, 1.0)),
+                tv.transforms.CenterCrop(192),
                 tv.transforms.ToTensor(),
                 tv.transforms.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5]),
             ]
@@ -95,6 +96,7 @@ class CaptionDatasetForTraining(Dataset):
             "pixel_values": pixel_values,
             "input_ids": input_ids,
             "attention_mask": attention_mask,
+            "pad_token_id": self.processor.tokenizer.pad_token_id if self.processor.tokenizer.pad_token_id is not None else self.processor.tokenizer.eos_token_id,
             "caption": item["caption"],
             "positives": self.positives[self.dataset.captions[idx]["image_file"]],
         }
@@ -132,8 +134,10 @@ class CLIP(nn.Module):
         """Customize load method, load projection additional parameters"""
 
         additional_weights_path = Path(load_directory) / "additional_weights.pt"
+        if not additional_weights_path.is_file():
+            raise FileNotFoundError(additional_weights_path)
         if additional_weights_path.exists():
-            additional_state_dict = torch.load(additional_weights_path, map_location="cpu")
+            additional_state_dict = torch.load(additional_weights_path, map_location="cpu", weights_only=True)
 
             for name, param in self.named_parameters():
                 if "vision_encoder." in name or "text_encoder." in name:
@@ -226,15 +230,7 @@ def compute_clip_loss(
     Returns:
         The loss for the CLIP model.
     """
-    image_features, text_features, scale = outputs
-    logits = scale.float() * (image_features.float() @ text_features.float().T)
-    positives = labels.to(logits.device).float()
-    if positives.shape != logits.shape:
-        raise ValueError("Contrastive positive matrix does not match logits")
-    def loss(scores, mask):
-        targets = mask / mask.sum(dim=1, keepdim=True).clamp(min=1)
-        return -(targets * F.log_softmax(scores, dim=1)).sum(dim=1).mean()
-    return (loss(logits, positives) + loss(logits.T, positives.T)) / 2
+    return multi_positive_loss(outputs, labels, num_items_in_batch)
 
 
 def get_target_modules_for_lora(model: nn.Module) -> list[str]:
@@ -263,6 +259,7 @@ def train(
     max_steps: int = -1,
 ):
     vlm = BaseVLM()
+    processor = vlm.processor
 
     output_dir = Path(__file__).parent / output_dir
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -300,6 +297,8 @@ def train(
 
     # load dataset
     train_dataset = CaptionDataset(train_dataset_name, data_dir)
+    if not len(train_dataset):
+        raise ValueError("No CLIP training examples; run prepare first")
     train_dataset = CaptionDatasetForTraining(train_dataset, processor)
 
     training_args = TrainingArguments(
@@ -361,6 +360,7 @@ def demo_train():
 def test(ckpt_path: str, val_dataset: str = "valid_grader"):
     import tqdm
 
+    processor = AutoProcessor.from_pretrained("HuggingFaceTB/SmolVLM-256M-Instruct")
     testset = MultiChoiceQADataset(val_dataset)
 
     clip = load(ckpt_path)
