@@ -1,4 +1,6 @@
 from pathlib import Path
+from collections import defaultdict
+import math
 from typing import Any
 
 import torch
@@ -33,8 +35,6 @@ def load(model_name: str = "clip_model"):
 
     clip.model.load_pretrained(model_path)
     clip.model.eval()
-    if device == "cuda":
-        clip = clip.to(dtype=torch.bfloat16)
 
     return clip
 
@@ -52,7 +52,9 @@ def clip_data_collator(features: list[dict[str, torch.Tensor]]) -> dict[str, tor
     input_ids = torch.stack([pad_tensor(f["input_ids"], pad_value=processor.tokenizer.eos_token_id) for f in features])
     attention_mask = torch.stack([pad_tensor(f["attention_mask"], pad_value=0) for f in features])
     pixel_values = torch.stack([f["pixel_values"] for f in features])  # assume all are same shape
-    labels = torch.stack([pad_tensor(f["labels"], pad_value=-100) for f in features])
+    # Every caption known to be true of an image is a positive, not just the diagonal.
+    labels = torch.tensor([[int(b["caption"] in a["positives"]) for b in features]
+                           for a in features], dtype=torch.long)
 
     return {
         "input_ids": input_ids.long(),
@@ -65,6 +67,9 @@ def clip_data_collator(features: list[dict[str, torch.Tensor]]) -> dict[str, tor
 class CaptionDatasetForTraining(Dataset):
     def __init__(self, dataset: CaptionDataset, processor: AutoProcessor):
         self.dataset = dataset
+        self.positives = defaultdict(set)
+        for row in dataset.captions:
+            self.positives[row["image_file"]].add(row["caption"])
         self.image_processor = tv.transforms.Compose(
             [
                 tv.transforms.Resize(192),
@@ -90,19 +95,21 @@ class CaptionDatasetForTraining(Dataset):
             "pixel_values": pixel_values,
             "input_ids": input_ids,
             "attention_mask": attention_mask,
-            "labels": input_ids,  # placeholder to fit the collator
+            "caption": item["caption"],
+            "positives": self.positives[self.dataset.captions[idx]["image_file"]],
         }
 
 
 class CLIP(nn.Module):
     def __init__(
-        self, vision_encoder: nn.Module, text_encoder: nn.Module, proj_dim: int = 64, temperature: float = 0.07
+        self, vision_encoder: nn.Module, text_encoder: nn.Module, proj_dim: int = 256, temperature: float = 0.07
     ):
         super().__init__()
         self.vision_encoder = vision_encoder
         self.text_encoder = text_encoder
-        # TODO: implement the rest components
-        raise NotImplementedError("Not implemented")
+        self.image_projection = nn.Linear(2 * vision_encoder.config.hidden_size, proj_dim)
+        self.text_projection = nn.Linear(text_encoder.config.hidden_size, proj_dim)
+        self.logit_scale = nn.Parameter(torch.tensor(math.log(1 / temperature)))
 
     def encode_image(self, image: torch.Tensor) -> torch.Tensor:
         return self.vision_encoder(image)
@@ -131,7 +138,7 @@ class CLIP(nn.Module):
             for name, param in self.named_parameters():
                 if "vision_encoder." in name or "text_encoder." in name:
                     continue
-                param.data = additional_state_dict[name]
+                param.data.copy_(additional_state_dict[name].to(device=param.device, dtype=param.dtype))
 
     def set_trainable_parameters(self):
         for name, param in self.named_parameters():
@@ -180,7 +187,27 @@ class CLIP(nn.Module):
         Returns:
             TODO: think about the what values should be returned
         """
-        raise NotImplementedError("Not implemented")
+        vision = self.vision_encoder(pixel_values=pixel_values.to(next(self.vision_encoder.parameters()).dtype),
+                                     return_dict=True).last_hidden_state
+        # Preserve a local center signal in addition to the global scene.
+        n = math.isqrt(vision.shape[1])
+        if n * n == vision.shape[1] and n >= 3:
+            grid = vision.reshape(vision.shape[0], n, n, vision.shape[-1])
+            center = grid[:, n//3:n-n//3, n//3:n-n//3].mean(dim=(1,2))
+        else:
+            center = vision.mean(dim=1)
+        image_hidden = torch.cat((vision.mean(dim=1), center), dim=-1)
+        hidden = self.text_encoder(input_ids=input_ids, attention_mask=attention_mask,
+                                   use_cache=False, return_dict=True).last_hidden_state
+        if attention_mask is None:
+            text_hidden = hidden[:, -1]
+        else:
+            positions = torch.arange(hidden.shape[1], device=hidden.device).expand_as(attention_mask)
+            last = positions.masked_fill(attention_mask == 0, -1).max(dim=1).values.clamp(min=0)
+            text_hidden = hidden[torch.arange(hidden.shape[0], device=hidden.device), last]
+        image_feature = F.normalize(self.image_projection(image_hidden.to(self.image_projection.weight.dtype)).float(), dim=-1)
+        text_feature = F.normalize(self.text_projection(text_hidden.to(self.text_projection.weight.dtype)).float(), dim=-1)
+        return image_feature, text_feature, self.logit_scale.float().clamp(max=math.log(100)).exp()
 
 
 def compute_clip_loss(
@@ -199,7 +226,15 @@ def compute_clip_loss(
     Returns:
         The loss for the CLIP model.
     """
-    raise NotImplementedError("Not implemented")
+    image_features, text_features, scale = outputs
+    logits = scale.float() * (image_features.float() @ text_features.float().T)
+    positives = labels.to(logits.device).float()
+    if positives.shape != logits.shape:
+        raise ValueError("Contrastive positive matrix does not match logits")
+    def loss(scores, mask):
+        targets = mask / mask.sum(dim=1, keepdim=True).clamp(min=1)
+        return -(targets * F.log_softmax(scores, dim=1)).sum(dim=1).mean()
+    return (loss(logits, positives) + loss(logits.T, positives.T)) / 2
 
 
 def get_target_modules_for_lora(model: nn.Module) -> list[str]:
@@ -218,12 +253,14 @@ def get_target_modules_for_lora(model: nn.Module) -> list[str]:
 
 def train(
     data_dir: Path | None = None,
-    output_dir: str = "clip",
-    num_train_epochs: float = 0.05,  # for debugging purpose, increase this once the dry run works
-    per_device_train_batch_size: int = 1024,
+    train_dataset_name: str = "train",
+    output_dir: str = "clip_model",
+    num_train_epochs: float = 2.0,
+    per_device_train_batch_size: int = 24,
     gradient_accumulation_steps: int = 1,
-    learning_rate: float = 5e-4,
-    num_workers: int = 16,
+    learning_rate: float = 2e-4,
+    num_workers: int = 2,
+    max_steps: int = -1,
 ):
     vlm = BaseVLM()
 
@@ -238,7 +275,7 @@ def train(
     # Initialize model and processor
     vision_encoder = vlm.model.model.vision_model
     text_encoder = vlm.model.model.text_model
-    model = CLIP(vision_encoder, text_encoder).to(device).bfloat16()
+    model = CLIP(vision_encoder, text_encoder).to(device)
     model.set_trainable_parameters()
 
     peft_config = LoraConfig(
@@ -252,14 +289,17 @@ def train(
         bias="none",
     )
     model = get_peft_model(model, peft_config)
+    # PEFT freezes the base model, including projections; unfreeze them AFTER wrapping.
+    model.model.set_trainable_parameters()
+    assert model.model.image_projection.weight.requires_grad
+    assert model.model.text_projection.weight.requires_grad
     model.print_trainable_parameters()
     model.to(device)
     model.train()
-    model.gradient_checkpointing_enable()
     model.enable_input_require_grads()
 
     # load dataset
-    train_dataset = CaptionDataset("train", data_dir)
+    train_dataset = CaptionDataset(train_dataset_name, data_dir)
     train_dataset = CaptionDatasetForTraining(train_dataset, processor)
 
     training_args = TrainingArguments(
@@ -270,12 +310,18 @@ def train(
         per_device_train_batch_size=per_device_train_batch_size,
         gradient_accumulation_steps=gradient_accumulation_steps,
         gradient_checkpointing=True,
+        gradient_checkpointing_kwargs={"use_reentrant": False},
         learning_rate=learning_rate,
-        bf16=True if device == "cuda" else False,
-        logging_steps=1,
+        bf16=device == "cuda" and (torch.cuda.get_device_capability()[0] >= 8),
+        fp16=device == "cuda" and not (torch.cuda.get_device_capability()[0] >= 8),
+        remove_unused_columns=False,
+        max_steps=max_steps,
+        warmup_ratio=0.05,
+        max_grad_norm=1.0,
+        logging_steps=25,
         save_strategy="steps",
-        save_steps=50,
-        save_total_limit=2,
+        save_steps=250,
+        save_total_limit=1,
         label_names=["labels"],
         dataloader_num_workers=num_workers,
     )
@@ -311,6 +357,7 @@ def demo_train():
     )
 
 
+@torch.inference_mode()
 def test(ckpt_path: str, val_dataset: str = "valid_grader"):
     import tqdm
 

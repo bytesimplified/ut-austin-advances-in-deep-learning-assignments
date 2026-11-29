@@ -14,6 +14,7 @@ from .data import VQADataset, benchmark
 DEVICE = "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
 
 processor = AutoProcessor.from_pretrained("HuggingFaceTB/SmolVLM-256M-Instruct")
+processor.image_processor.do_image_splitting = False
 
 
 def load(model_name: str = "vlm_model") -> BaseVLM:
@@ -66,38 +67,28 @@ class VQADatasetForTraining(Dataset):
     def __getitem__(self, idx: int) -> dict:
         item = self.dataset[idx]
         image = Image.open(item["image_path"]).convert("RGB")
-        # Prepare input text in chat format
-        input_message = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": item["question"]}]}]
-        prompt = self.processor.apply_chat_template(input_message, add_generation_prompt=True)
-        full_text = prompt + item["answer"]  # append the answer to the prompt
-
-        inputs = self.processor(
-            images=image,
-            text=full_text,
-            return_tensors="pt",
-            padding=True,
-            truncation=True,
-            padding_side="left",
-        )
-
+        user = {"role": "user", "content": [{"type": "image"}, {"type": "text", "text": item["question"]}]}
+        assistant = {"role": "assistant", "content": [{"type": "text", "text": str(item["answer"])}]}
+        prompt = self.processor.apply_chat_template([user], add_generation_prompt=True, tokenize=False)
+        full = self.processor.apply_chat_template([user, assistant], add_generation_prompt=False, tokenize=False)
+        prefix = self.processor(images=image, text=prompt, return_tensors="pt")
+        inputs = self.processor(images=image, text=full, return_tensors="pt")
         input_ids = inputs["input_ids"].squeeze(0)
         attention_mask = inputs["attention_mask"].squeeze(0)
-
-        # Get answer length
-        answer_ids = self.processor(
-            images=None, text=item["answer"], return_tensors="pt", truncation=True
-        ).input_ids.squeeze(0)
-        answer_len = len(answer_ids)
-
-        # Prepare labels: mask everything except the answer tokens
+        prefix_ids = prefix["input_ids"].squeeze(0)
+        common = 0
+        for a, b in zip(prefix_ids.tolist(), input_ids.tolist()):
+            if a != b:
+                break
+            common += 1
+        if common < len(prefix_ids) - 2 or common == len(input_ids):
+            raise ValueError("Training and generation prompt tokenization disagree")
         labels = input_ids.clone()
-        labels[:-answer_len] = -100  # only keep loss on answer
-
-        # Ensure EOS token is at the end of the sequence
-        if input_ids[-1] != self.processor.tokenizer.eos_token_id:
-            input_ids = torch.cat([input_ids, torch.tensor([self.processor.tokenizer.eos_token_id])])
-            attention_mask = torch.cat([attention_mask, torch.tensor([1])])
-            labels = torch.cat([labels, torch.tensor([self.processor.tokenizer.eos_token_id])])
+        labels[:common] = -100
+        labels[attention_mask == 0] = -100
+        decoded = self.processor.tokenizer.decode(labels[labels != -100], skip_special_tokens=True).strip()
+        if decoded != str(item["answer"]).strip():
+            raise ValueError(f"Answer supervision mismatch: {decoded!r} versus {item['answer']!r}")
 
         return {
             "input_ids": input_ids.long(),
@@ -110,15 +101,16 @@ class VQADatasetForTraining(Dataset):
 def train(
     data_dir: Path | None = None,
     train_dataset_name: str = "train",
-    output_dir: str = "vlm_sft",
-    num_train_epochs: int = 0.05,  # use only 0.05 epoch for training
-    per_device_train_batch_size: int = 8,
+    output_dir: str = "vlm_model",
+    num_train_epochs: float = 2.0,
+    per_device_train_batch_size: int = 2,
     gradient_accumulation_steps: int = 4,
-    learning_rate: float = 5e-4,
+    learning_rate: float = 1e-4,
     lora_r: int = 8,
     lora_alpha: int = 32,
     lora_dropout: float = 0.0,
-    num_workers: int = 16,
+    num_workers: int = 2,
+    max_steps: int = -1,
 ):
     """
     Fine-tune a VLM model using LoRA.
@@ -176,6 +168,9 @@ def train(
     if processor.tokenizer.pad_token is None:
         processor.tokenizer.pad_token = processor.tokenizer.eos_token
 
+    for i in range(min(16, len(train_dataset))):
+        _ = train_dataset[i]  # fail fast on invalid supervision
+
     # Configure training arguments
     training_args = TrainingArguments(
         output_dir=output_dir,
@@ -185,11 +180,18 @@ def train(
         per_device_train_batch_size=per_device_train_batch_size,
         gradient_accumulation_steps=gradient_accumulation_steps,
         learning_rate=learning_rate,
-        bf16=True if DEVICE == "cuda" else False,
-        logging_steps=1,
+        bf16=DEVICE == "cuda" and (torch.cuda.get_device_capability()[0] >= 8),
+        fp16=DEVICE == "cuda" and not (torch.cuda.get_device_capability()[0] >= 8),
+        max_steps=max_steps,
+        warmup_ratio=0.05,
+        max_grad_norm=1.0,
+        gradient_checkpointing=True,
+        gradient_checkpointing_kwargs={"use_reentrant": False},
+        remove_unused_columns=False,
+        logging_steps=25,
         save_strategy="steps",
-        save_steps=50,
-        save_total_limit=2,
+        save_steps=250,
+        save_total_limit=1,
         label_names=["labels"],
         dataloader_num_workers=num_workers,
     )
