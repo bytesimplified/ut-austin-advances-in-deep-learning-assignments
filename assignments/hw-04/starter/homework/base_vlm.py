@@ -15,6 +15,9 @@ class BaseVLM:
 
         # important to set this to False, otherwise too many image tokens
         self.processor.image_processor.do_image_splitting = False
+        self.processor.tokenizer.padding_side = "left"
+        if self.processor.tokenizer.pad_token_id is None:
+            self.processor.tokenizer.pad_token = self.processor.tokenizer.eos_token
 
         self.model = AutoModelForVision2Seq.from_pretrained(
             checkpoint,
@@ -62,7 +65,11 @@ class BaseVLM:
             List of generated text responses
         """
         # Load images
-        images = [load_image(img_path) for img_path in image_paths]
+        if len(image_paths) != len(questions):
+            raise ValueError("Image/question count mismatch")
+        if not questions:
+            return []
+        images = [[load_image(img_path).convert("RGB")] for img_path in image_paths]
 
         # Create input messages with proper image tokens
         messages = []
@@ -80,7 +87,7 @@ class BaseVLM:
         # Prepare inputs
         prompts = [self.processor.apply_chat_template(message, add_generation_prompt=True, tokenize=False) for message in messages]
         inputs = self.processor(
-            text=prompts, images=images, return_tensors="pt", padding=True, truncation=True, padding_side="left"
+            text=prompts, images=images, return_tensors="pt", padding=True, truncation=True
         )
         inputs = {k: v.to(self.device) for k, v in inputs.items()}
 
@@ -89,6 +96,7 @@ class BaseVLM:
             "max_new_tokens": 16,
             "do_sample": temperature > 0,
             "eos_token_id": self.processor.tokenizer.eos_token_id,
+            "pad_token_id": self.processor.tokenizer.pad_token_id,
         }
 
         if temperature > 0:
@@ -96,6 +104,9 @@ class BaseVLM:
 
         if num_return_sequences is not None:
             generate_params["num_return_sequences"] = num_return_sequences
+
+        if num_return_sequences is not None and num_return_sequences > 1 and temperature <= 0:
+            generate_params["num_beams"] = num_return_sequences
 
         # Generate outputs
         with torch.no_grad():
