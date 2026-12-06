@@ -64,9 +64,23 @@ setup() {
   fi
   [[ -f "$PROJECT/run_hw4.py" && -f "$PROJECT/gpu_smoke.py" ]]
   git -C "$CHECKOUT" rev-parse HEAD | tee "$OUT/source_revision.txt"
-  if [[ ! -x "$PY" ]]; then
-    python3 -m venv "$WORK/venv"
+  # Colab may ship Python 3.13 or a broken ensurepip. Use a managed 3.11
+  # interpreter and seed pip via uv instead of the system's venv bootstrap.
+  if ! [[ -x "$PY" ]] || ! "$PY" -c 'import sys, pip; assert sys.version_info[:2] == (3, 11)' >/dev/null 2>&1; then
+    echo "Creating isolated Python 3.11 environment with uv"
+    UV="$WORK/bin/uv"
+    if [[ ! -x "$UV" ]]; then
+      mkdir -p "$WORK/bin"
+      curl --fail --location --retry 3 https://astral.sh/uv/install.sh -o "$WORK/uv-install.sh"
+      UV_INSTALL_DIR="$WORK/bin" UV_NO_MODIFY_PATH=1 sh "$WORK/uv-install.sh"
+    fi
+    "$UV" --version
+    export UV_PYTHON_INSTALL_DIR="$WORK/managed-python"
+    "$UV" python install 3.11
+    # Remove only the failed environment, not datasets, source, or checkpoints.
+    "$UV" venv --clear --python 3.11 --managed-python --seed "$WORK/venv"
   fi
+  "$PY" -c 'import sys, pip; assert sys.version_info[:2] == (3, 11); print("Python:", sys.version, "| pip:", pip.__version__)'
   # Isolate the course's versions from Colab's changing packages (including torchao).
   "$PY" -m pip install --no-cache-dir --upgrade pip
   "$PY" -m pip install --no-cache-dir torch==2.6.0 torchvision==0.21.0 \
