@@ -1,6 +1,11 @@
 name: HW4 regression checks
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - 'assignments/hw-04/**'
+      - '.github/workflows/hw4-regressions.yml'
   pull_request:
     paths:
       - 'assignments/hw-04/**'
@@ -26,6 +31,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+      - name: Check Colab launcher
+        run: |
+          bash -n run_hw4_colab.sh
+          bash run_hw4_colab.sh --help
+          if bash run_hw4_colab.sh invalid; then exit 1; fi
+          if bash run_hw4_colab.sh setup; then exit 1; fi
       - name: Install CPU test dependencies
         run: |
           python -m pip install --upgrade pip
