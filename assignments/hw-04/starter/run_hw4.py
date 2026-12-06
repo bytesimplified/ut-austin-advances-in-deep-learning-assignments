@@ -95,10 +95,10 @@ def main():
     if args.stage == "smoke" or (args.stage == "all" and not args.skip_smoke):
         run("-m","unittest","discover","-s","tests","-v")
         run("-m","homework.finetune","train","--output_dir","_smoke_vlm",
-            "--max_steps",args.smoke_steps,"--per_device_train_batch_size",2,
+            "--max_steps",args.smoke_steps,"--per_device_train_batch_size",args.vlm_batch,
             "--gradient_accumulation_steps",1,"--num_workers",0)
         run("-m","homework.clip","train","--output_dir","_smoke_clip",
-            "--max_steps",args.smoke_steps,"--per_device_train_batch_size",2,
+            "--max_steps",args.smoke_steps,"--per_device_train_batch_size",args.clip_batch,
             "--gradient_accumulation_steps",1,"--num_workers",0)
         run("gpu_smoke.py")
     if args.stage in ("all","vlm"):
